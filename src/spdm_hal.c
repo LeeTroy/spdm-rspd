@@ -27,6 +27,7 @@
 
 #include "cptra.h"
 #include "log.h"
+#include "mctp.h"
 #include "standalone.h"
 
 /* ---------------------------------------------------------------- signing */

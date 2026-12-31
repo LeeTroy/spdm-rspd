@@ -34,11 +34,15 @@
 #include "log.h"
 #include "mctp.h"
 #include "standalone.h"
+#include "tcp.h"
 
 #define DEFAULT_CTL_PATH	"/run/spdm-rspd.sock"
 #define DEFAULT_IROT_EID	10
 /* Just below the 6 s after which the kernel forgets an unanswered MCTP tag */
 #define DEFAULT_TIMEOUT_MS	5500
+
+/* A TCP client outside of a secure session may be silent for this long */
+#define TCP_IDLE_MS		30000
 
 enum mode { MODE_BRIDGE, MODE_STANDALONE };
 static const char *const mode_name[] = { "bridge", "standalone" };
@@ -50,6 +54,7 @@ static struct {
 	int timeout_ms;
 	const char *mbox;
 	const char *ctl_path;
+	const char *tcp;		/* Address to listen on, NULL for no TCP */
 } opt = {
 	.mode = MODE_BRIDGE,
 	.eid = MCTP_ADDR_ANY,
@@ -87,7 +92,7 @@ static int start_mode(enum mode mode)
 	} else {
 		ret = cptra_ipc_open(opt.mbox);
 		if (!ret)
-			ret = standalone_start();
+			ret = standalone_start(opt.tcp != NULL);
 		if (ret)
 			cptra_ipc_close();
 	}
@@ -116,6 +121,8 @@ static int switch_mode(enum mode mode)
 	ret = start_mode(mode);
 	if (ret)
 		return ret;
+	/* Requesters have to start again. TCP can tell them so. */
+	tcp_disconnect();
 	stop_mode(opt.mode);
 	opt.mode = mode;
 	return 0;
@@ -170,7 +177,7 @@ static int ctl_listen(void)
 static void ctl_serve(int listen_fd)
 {
 	const struct timeval tv = { .tv_usec = 200000 };
-	char cmd[32], reply[160];
+	char cmd[32], reply[320], tcp[160];
 	enum mode mode;
 	ssize_t len;
 	int fd, ret;
@@ -187,8 +194,9 @@ static void ctl_serve(int listen_fd)
 	cmd[len] = '\0';
 
 	if (!strcmp(cmd, "status")) {
-		snprintf(reply, sizeof(reply), "mode: %s\nrequests: %llu", mode_name[opt.mode],
-			 (unsigned long long)requests);
+		tcp_status(tcp, sizeof(tcp));
+		snprintf(reply, sizeof(reply), "mode: %s\nrequests: %llu\ntcp: %s",
+			 mode_name[opt.mode], (unsigned long long)requests, tcp);
 	} else if (!parse_mode(cmd, &mode)) {
 		ret = switch_mode(mode);
 		if (ret)
@@ -207,7 +215,7 @@ static void ctl_serve(int listen_fd)
 static int ctl_client(const char *cmd)
 {
 	struct sockaddr_un addr;
-	char reply[256];
+	char reply[320];
 	ssize_t len;
 	int fd;
 
@@ -231,10 +239,19 @@ static int ctl_client(const char *cmd)
 
 /* -------------------------------------------------------------- main loop */
 
-static void serve_request(int fd)
+static void handle_request(const struct peer *peer, const void *buf, size_t len)
+{
+	requests++;
+	if (opt.mode == MODE_BRIDGE)
+		bridge_request(peer, buf, len);
+	else
+		standalone_request(peer, buf, len);
+}
+
+static void serve_mctp(int fd)
 {
 	static uint8_t buf[MCTP_MSG_MAX];
-	struct sockaddr_mctp peer;
+	struct peer peer = { 0 };
 	ssize_t len;
 
 	len = mctp_recv_request(fd, buf, sizeof(buf), &peer);
@@ -243,13 +260,30 @@ static void serve_request(int fd)
 			log_dbg("ignoring a message: %s", strerror((int)-len));
 		return;
 	}
-
-	requests++;
-	if (opt.mode == MODE_BRIDGE)
-		bridge_request(fd, &peer, buf, len);
-	else
-		standalone_request(fd, &peer, buf, len);
+	handle_request(&peer, buf, len);
 }
+
+static void tcp_closed(void)
+{
+	if (opt.mode == MODE_STANDALONE)
+		standalone_tcp_closed();
+}
+
+static int tcp_idle_ms(void)
+{
+	int session = opt.mode == MODE_STANDALONE ? standalone_tcp_session() : 0;
+
+	return session ? session * 1000 : TCP_IDLE_MS;
+}
+
+static const struct tcp_ops tcp_ops = {
+	.request = handle_request,
+	.closed = tcp_closed,
+	.idle_ms = tcp_idle_ms,
+};
+
+/* Fixed places in the poll set */
+enum { FD_CTL, FD_MCTP, FD_TCP = FD_MCTP + 2, FD_BRIDGE = FD_TCP + TCP_MAX_FDS };
 
 static int run(int ctl, const int spdm[2])
 {
@@ -263,14 +297,21 @@ static int run(int ctl, const int spdm[2])
 
 	while (!quit) {
 		bool bridge = opt.mode == MODE_BRIDGE;
-		struct pollfd pfd[3 + BRIDGE_MAX_FDS] = {
+		struct pollfd pfd[FD_BRIDGE + BRIDGE_MAX_FDS] = {
 			{ .fd = ctl, .events = POLLIN },
 			{ .fd = spdm[0], .events = POLLIN },
 			{ .fd = spdm[1], .events = POLLIN },
 		};
-		int nfds = 3 + (bridge ? bridge_pollfds(&pfd[3]) : 0);
+		int nfds = FD_BRIDGE + (bridge ? bridge_pollfds(&pfd[FD_BRIDGE]) : 0);
 		int ms = bridge ? bridge_timeout() : standalone_timeout();
-		struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
+		int tcp_ms = tcp_timeout();
+		struct timespec ts;
+
+		if (ms < 0 || (tcp_ms >= 0 && tcp_ms < ms))
+			ms = tcp_ms;
+		ts.tv_sec = ms / 1000;
+		ts.tv_nsec = (ms % 1000) * 1000000L;
+		tcp_pollfds(&pfd[FD_TCP]);
 
 		if (ppoll(pfd, nfds, ms < 0 ? NULL : &ts, &orig) < 0) {
 			if (errno == EINTR)
@@ -284,12 +325,13 @@ static int run(int ctl, const int spdm[2])
 		else
 			standalone_poll();
 
-		if (pfd[1].revents)
-			serve_request(spdm[0]);
-		if (pfd[2].revents)
-			serve_request(spdm[1]);
+		for (int i = 0; i < 2; i++) {
+			if (pfd[FD_MCTP + i].revents)
+				serve_mctp(spdm[i]);
+		}
+		tcp_poll(&pfd[FD_TCP]);
 
-		if (pfd[0].revents)
+		if (pfd[FD_CTL].revents)
 			ctl_serve(ctl);
 	}
 
@@ -310,6 +352,8 @@ static void usage(FILE *f)
 		"                         standalone: answer them with libspdm and Caliptra\n"
 		"  -e, --eid EID          local EID to serve (default: any). Needed when another\n"
 		"                         program, such as spdmd, listens on any EID\n"
+		"  -T, --tcp ADDR[:PORT]  also serve SPDM over TCP on this address (default: off,\n"
+		"                         port %d), e.g. 192.0.2.1, 0.0.0.0 or [::]:4194\n"
 		"  -i, --irot-eid EID     aspeed-irot's EID, for bridge mode (default: %d)\n"
 		"  -t, --timeout MS       wait for aspeed-irot, for bridge mode (default: %d)\n"
 		"  -d, --mbox DEV         Caliptra IPC device, for standalone mode\n"
@@ -317,7 +361,7 @@ static void usage(FILE *f)
 		"  -s, --socket PATH      control socket (default: %s)\n"
 		"  -v, --verbose          log every message\n"
 		"  -h, --help             show this help\n",
-		DEFAULT_IROT_EID, DEFAULT_TIMEOUT_MS, CPTRA_IPC_DEFAULT_DEV, DEFAULT_CTL_PATH);
+		TCP_DEFAULT_PORT, DEFAULT_IROT_EID, DEFAULT_TIMEOUT_MS, CPTRA_IPC_DEFAULT_DEV, DEFAULT_CTL_PATH);
 }
 
 static int parse_number(const char *text, long min, long max, long *value)
@@ -334,6 +378,7 @@ int main(int argc, char **argv)
 	static const struct option longopts[] = {
 		{ "mode", required_argument, NULL, 'm' },
 		{ "eid", required_argument, NULL, 'e' },
+		{ "tcp", required_argument, NULL, 'T' },
 		{ "irot-eid", required_argument, NULL, 'i' },
 		{ "timeout", required_argument, NULL, 't' },
 		{ "mbox", required_argument, NULL, 'd' },
@@ -343,12 +388,12 @@ int main(int argc, char **argv)
 		{ 0 },
 	};
 	const struct sigaction sa = { .sa_handler = on_signal };
-	static const uint8_t types[2] = { MCTP_TYPE_SPDM, MCTP_TYPE_SECURED_SPDM };
+	static const uint8_t types[2] = { SPDM_TYPE_CLEAR, SPDM_TYPE_SECURED };
 	int spdm[2] = { -1, -1 };
 	int c, ctl, ret;
 	long n;
 
-	while ((c = getopt_long(argc, argv, "m:e:i:t:d:s:vh", longopts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "m:e:T:i:t:d:s:vh", longopts, NULL)) != -1) {
 		bool bad = false;
 
 		switch (c) {
@@ -358,6 +403,9 @@ int main(int argc, char **argv)
 		case 'e':
 			bad = parse_number(optarg, 8, 254, &n);
 			opt.eid = n;
+			break;
+		case 'T':
+			opt.tcp = optarg;
 			break;
 		case 'i':
 			bad = parse_number(optarg, 8, 254, &n);
@@ -422,11 +470,21 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (opt.tcp) {
+		c = tcp_open(opt.tcp, &tcp_ops);
+		if (c) {
+			log_err("cannot listen on TCP address %s: %s", opt.tcp, strerror(-c));
+			goto out;
+		}
+	}
+
 	if (start_mode(opt.mode))
 		goto out;
 	ret = run(ctl, spdm);
+	tcp_disconnect();
 	stop_mode(opt.mode);
 out:
+	tcp_close();
 	for (int i = 0; i < 2; i++) {
 		if (spdm[i] >= 0)
 			close(spdm[i]);

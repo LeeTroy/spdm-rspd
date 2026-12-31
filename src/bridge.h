@@ -10,7 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "mctp.h"
+#include "peer.h"
 
 /*
  * Bridge mode: forward each SPDM message to aspeed-irot over MCTP (the
@@ -25,6 +25,10 @@
  *
  * Beyond that, the newest request of each requester waits here: SPDM allows a
  * requester one outstanding request, so a newer one replaces it.
+ *
+ * Secure sessions cannot be bridged from TCP. The two bindings frame secured
+ * messages differently inside what is encrypted, and only aspeed-irot has the
+ * keys. So TCP requesters get an error for KEY_EXCHANGE and PSK_EXCHANGE.
  */
 #define BRIDGE_MAX_FDS	7
 
@@ -33,8 +37,8 @@ void bridge_init(uint8_t irot_eid, int timeout_ms);
 /* Drop the requests in flight, if any, and close all sockets */
 void bridge_stop(void);
 
-/* Forward a request, now or when there is room. fd is the socket it came from, used for the response. */
-void bridge_request(int fd, const struct sockaddr_mctp *peer, const void *buf, size_t len);
+/* Forward a request, now or when there is room */
+void bridge_request(const struct peer *peer, const void *buf, size_t len);
 
 /* Fill in the sockets to poll for responses; returns how many */
 int bridge_pollfds(struct pollfd pfd[BRIDGE_MAX_FDS]);

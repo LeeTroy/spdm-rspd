@@ -6,6 +6,8 @@ After=mctpd.service mctp-local.service
 [Service]
 # Set SPDM_RSPD_ARGS here to change the mode or the EID, for example:
 #   SPDM_RSPD_ARGS=--mode standalone --eid 11
+# or to serve SPDM over TCP as well:
+#   SPDM_RSPD_ARGS=--mode bridge --eid 11 --tcp 0.0.0.0
 Environment="SPDM_RSPD_ARGS=--mode bridge --eid 11"
 EnvironmentFile=-/etc/default/spdm-rspd
 ExecStart=/usr/sbin/spdm-rspd $SPDM_RSPD_ARGS
@@ -19,7 +21,7 @@ ProtectSystem=strict
 ReadWritePaths=/run
 ProtectHome=yes
 PrivateTmp=yes
-RestrictAddressFamilies=AF_MCTP AF_UNIX
+RestrictAddressFamilies=AF_MCTP AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
 
 [Install]

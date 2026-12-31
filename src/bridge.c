@@ -13,6 +13,14 @@
 
 #include "bridge.h"
 #include "log.h"
+#include "mctp.h"
+
+#define SPDM_ERROR			0x7F
+#define SPDM_GET_VERSION		0x84
+#define SPDM_KEY_EXCHANGE		0xE4
+#define SPDM_PSK_EXCHANGE		0xE6
+#define SPDM_ERR_UNEXPECTED_REQUEST	0x04
+#define SPDM_ERR_UNSUPPORTED_REQUEST	0x07
 
 /* aspeed-irot queues four requests; leave room for local requesters */
 #define MAX_IN_FLIGHT	3
@@ -34,15 +42,13 @@ struct request {
 	int fd;				/* Own socket: only gets this response */
 	uint32_t seq;
 	int64_t sent;
-	int reply_fd;
-	struct sockaddr_mctp peer;
+	struct peer peer;
 };
 
 struct waiting {
 	void *buf;			/* NULL: unused */
 	size_t len;
-	int reply_fd;
-	struct sockaddr_mctp peer;
+	struct peer peer;
 };
 
 static struct {
@@ -53,7 +59,8 @@ static struct {
 	struct waiting waiting[MAX_WAITING];	/* Oldest first */
 
 	bool have_last;
-	uint8_t last_eid;		/* Last requester, for the log */
+	struct peer last;		/* Last requester, for the log */
+	uint32_t tcp_id;		/* TCP connection that sent GET_VERSION */
 } b;
 
 static uint8_t rsp[MCTP_MSG_MAX];
@@ -84,11 +91,14 @@ void bridge_stop(void)
 		if (!b.req[i].used)
 			continue;
 		if (!b.req[i].expired)
-			log_warn("dropping a request in flight from EID %u",
-				 b.req[i].peer.smctp_addr.s_addr);
+			log_warn("dropping a request in flight from %s", b.req[i].peer.name);
+		if (!b.req[i].expired)
+			peer_no_reply(&b.req[i].peer);
 		release(&b.req[i]);
 	}
 	for (int i = 0; i < MAX_WAITING; i++) {
+		if (b.waiting[i].buf)
+			peer_no_reply(&b.waiting[i].peer);
 		free(b.waiting[i].buf);
 		b.waiting[i].buf = NULL;
 	}
@@ -130,16 +140,16 @@ int bridge_timeout(void)
 	return left > 0 ? (int)left : 0;
 }
 
-static void forward(int fd, const struct sockaddr_mctp *peer, const void *buf, size_t len)
+static void forward(const struct peer *peer, const void *buf, size_t len)
 {
 	struct sockaddr_mctp addr = {
 		.smctp_family = AF_MCTP,
 		.smctp_network = MCTP_NET_ANY,
 		.smctp_addr.s_addr = b.eid,
-		.smctp_type = peer->smctp_type,
+		.smctp_type = peer->type,
 		.smctp_tag = MCTP_TAG_OWNER,
 	};
-	uint8_t src = peer->smctp_addr.s_addr;
+	static unsigned int changes;
 	struct request *r = b.req;
 
 	while (r < &b.req[BRIDGE_MAX_FDS] && r->used)
@@ -147,20 +157,22 @@ static void forward(int fd, const struct sockaddr_mctp *peer, const void *buf, s
 	if (r == &b.req[BRIDGE_MAX_FDS])
 		return;		/* Not reached: callers check ready() */
 
-	if (b.have_last && b.last_eid != src)
-		log_info("requester changed from EID %u to EID %u; the iRoT keeps one SPDM connection",
-			 b.last_eid, src);
+	if (b.have_last && !peer_same(&b.last, peer) && log_sparse(&changes))
+		log_info("requester changed from %s to %s; the iRoT keeps one SPDM connection (%u so far)",
+			 b.last.name, peer->name, changes);
 	b.have_last = true;
-	b.last_eid = src;
+	b.last = *peer;
 
 	r->fd = socket(AF_MCTP, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (r->fd < 0) {
 		log_err("MCTP socket: %s", strerror(errno));
+		peer_no_reply(peer);
 		return;
 	}
 	if (sendto(r->fd, buf, len, 0, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		log_err("cannot reach the iRoT at EID %u: %s", b.eid, strerror(errno));
 		close(r->fd);
+		peer_no_reply(peer);
 		return;
 	}
 
@@ -168,9 +180,8 @@ static void forward(int fd, const struct sockaddr_mctp *peer, const void *buf, s
 	r->expired = false;
 	r->seq = b.seq++;
 	r->sent = now_ms();
-	r->reply_fd = fd;
 	r->peer = *peer;
-	log_dbg("EID %u -> iRoT: type %u, %zu bytes", src, peer->smctp_type, len);
+	log_dbg("%s -> iRoT: type %u, %zu bytes", peer->name, peer->type, len);
 }
 
 static void remove_waiting(int i)
@@ -180,15 +191,14 @@ static void remove_waiting(int i)
 	b.waiting[MAX_WAITING - 1].buf = NULL;
 }
 
-static void wait_for_room(int fd, const struct sockaddr_mctp *peer, const void *buf, size_t len)
+static void wait_for_room(const struct peer *peer, const void *buf, size_t len)
 {
 	static unsigned int dropped;
 	struct waiting *w;
 	int i;
 
 	for (i = 0; i < MAX_WAITING && b.waiting[i].buf; i++) {
-		if (b.waiting[i].peer.smctp_addr.s_addr == peer->smctp_addr.s_addr &&
-		    b.waiting[i].peer.smctp_network == peer->smctp_network) {
+		if (peer_same(&b.waiting[i].peer, peer)) {
 			remove_waiting(i);
 			i--;
 		}
@@ -197,27 +207,65 @@ static void wait_for_room(int fd, const struct sockaddr_mctp *peer, const void *
 	w = &b.waiting[i];
 	if (i == MAX_WAITING || !(w->buf = malloc(len))) {
 		if (log_sparse(&dropped))
-			log_warn("busy, dropping a request from EID %u (%u so far)",
-				 peer->smctp_addr.s_addr, dropped);
+			log_warn("busy, dropping a request from %s (%u so far)",
+				 peer->name, dropped);
+		peer_no_reply(peer);
 		return;
 	}
 	memcpy(w->buf, buf, len);
 	w->len = len;
-	w->reply_fd = fd;
 	w->peer = *peer;
 }
 
-void bridge_request(int fd, const struct sockaddr_mctp *peer, const void *buf, size_t len)
+static void reply_error(const struct peer *peer, const uint8_t *req, uint8_t code)
 {
-	if (peer->smctp_addr.s_addr == b.eid) {
+	const uint8_t rsp[4] = { req[0], SPDM_ERROR, code,
+				 code == SPDM_ERR_UNSUPPORTED_REQUEST ? req[1] : 0 };
+
+	peer_reply(peer, SPDM_TYPE_CLEAR, rsp, sizeof(rsp));
+}
+
+/* Returns false if the message was dealt with here */
+static bool check_tcp_request(const struct peer *peer, const uint8_t *req, size_t len)
+{
+	if (peer->type != SPDM_TYPE_CLEAR || len < 4) {
+		peer_no_reply(peer);
+		return false;
+	}
+
+	/*
+	 * A TCP connection starts a new SPDM connection. The iRoT does not know
+	 * about it, so keep the client from carrying on with somebody else's.
+	 */
+	if (req[1] == SPDM_GET_VERSION) {
+		b.tcp_id = peer->tcp_id;
+	} else if (b.tcp_id != peer->tcp_id) {
+		reply_error(peer, req, SPDM_ERR_UNEXPECTED_REQUEST);
+		return false;
+	}
+
+	if (req[1] == SPDM_KEY_EXCHANGE || req[1] == SPDM_PSK_EXCHANGE) {
+		log_dbg("%s: no secure sessions over TCP in bridge mode", peer->name);
+		reply_error(peer, req, SPDM_ERR_UNSUPPORTED_REQUEST);
+		return false;
+	}
+	return true;
+}
+
+void bridge_request(const struct peer *peer, const void *buf, size_t len)
+{
+	if (peer->tcp) {
+		if (!check_tcp_request(peer, buf, len))
+			return;
+	} else if (peer->addr.smctp_addr.s_addr == b.eid) {
 		log_dbg("ignoring a request from the iRoT itself (EID %u)", b.eid);
 		return;
 	}
 
 	if (ready())
-		forward(fd, peer, buf, len);
+		forward(peer, buf, len);
 	else
-		wait_for_room(fd, peer, buf, len);
+		wait_for_room(peer, buf, len);
 }
 
 /* Returns true if a response arrived, whether or not it was still wanted */
@@ -235,17 +283,17 @@ static bool relay_response(struct request *r)
 	}
 
 	if (len == 0 || (size_t)len > sizeof(rsp) || from.smctp_addr.s_addr != b.eid ||
-	    from.smctp_type != r->peer.smctp_type || (from.smctp_tag & MCTP_TAG_OWNER)) {
+	    from.smctp_type != r->peer.type || (from.smctp_tag & MCTP_TAG_OWNER)) {
 		log_warn("unexpected message from EID %u: type %u, %zd bytes",
 			 from.smctp_addr.s_addr, from.smctp_type, len);
 		return false;
 	}
 
-	log_dbg("iRoT -> EID %u: type %u, %zd bytes, %lld ms%s", r->peer.smctp_addr.s_addr,
+	log_dbg("iRoT -> %s: type %u, %zd bytes, %lld ms%s", r->peer.name,
 		from.smctp_type, len, (long long)(now_ms() - r->sent),
 		r->expired ? ", too late" : "");
 	if (!r->expired)
-		mctp_reply(r->reply_fd, &r->peer, from.smctp_type, rsp, len);
+		peer_reply(&r->peer, from.smctp_type, rsp, len);
 	return true;
 }
 
@@ -266,7 +314,8 @@ void bridge_poll(void)
 		 */
 		for (int j = 0; j < BRIDGE_MAX_FDS; j++) {
 			if (b.req[j].used && (int32_t)(b.req[j].seq - seq) < 0) {
-				relay_response(&b.req[j]);
+				if (!relay_response(&b.req[j]) && !b.req[j].expired)
+					peer_no_reply(&b.req[j].peer);
 				release(&b.req[j]);
 			}
 		}
@@ -283,6 +332,7 @@ void bridge_poll(void)
 				log_warn("no response from the iRoT within %d ms (%u so far)",
 					 b.timeout_ms, timeouts);
 			r->expired = true;
+			peer_no_reply(&r->peer);
 		}
 		if (now >= deadline(r))
 			release(r);
@@ -291,7 +341,7 @@ void bridge_poll(void)
 	while (b.waiting[0].buf && ready()) {
 		struct waiting *w = &b.waiting[0];
 
-		forward(w->reply_fd, &w->peer, w->buf, w->len);
+		forward(&w->peer, w->buf, w->len);
 		remove_waiting(0);
 	}
 }

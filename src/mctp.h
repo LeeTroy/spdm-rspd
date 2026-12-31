@@ -10,10 +10,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#include <linux/mctp.h>
-
-#define MCTP_TYPE_SPDM		0x05
-#define MCTP_TYPE_SECURED_SPDM	0x06
+#include "peer.h"
 
 /* MCTP carries no message length, so this only has to exceed any SPDM message */
 #define MCTP_MSG_MAX		0x10000
@@ -28,8 +25,7 @@ int64_t now_ms(void);
 int mctp_listen(uint8_t eid, uint8_t type);
 
 /* Receive a request. Returns its length, or a negative errno (-EAGAIN: none). */
-ssize_t mctp_recv_request(int fd, void *buf, size_t size, struct sockaddr_mctp *peer);
+ssize_t mctp_recv_request(int fd, void *buf, size_t size, struct peer *peer);
 
 /* Answer a request, with the tag it carried. Returns 0 or a negative errno. */
-int mctp_reply(int fd, const struct sockaddr_mctp *peer, uint8_t type,
-	       const void *buf, size_t len);
+int mctp_reply(const struct peer *peer, uint8_t type, const void *buf, size_t len);
