@@ -1,0 +1,4 @@
+option('static', type: 'boolean', value: true,
+       description: 'Link statically, so the binary runs on any rootfs')
+option('libspdm_jobs', type: 'integer', min: 1, value: 4,
+       description: 'Parallel jobs for the libspdm/OpenSSL build')
