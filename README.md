@@ -1,8 +1,8 @@
 # spdm-rspd
 
 SPDM responder daemon for the AST2700's CA35 Linux. It listens for SPDM over MCTP
-(message types 5 and 6) and answers in one of two modes, which can be changed
-while it runs.
+(message types 5 and 6), and over TCP if asked to, and answers in one of two modes,
+which can be changed while it runs.
 
 ```
                               +-- bridge ------> mctpmbox0 (MCTP over IPC) --> aspeed-irot (SSP)
@@ -59,10 +59,46 @@ SPDM on any EID, as OpenBMC's `spdmd` does. See `spdm-rspd --help` for the rest.
 Switching ends the requester's SPDM connection: it has to start again with
 GET_VERSION. If the new mode cannot start, the old one keeps running.
 
+## SPDM over TCP
+
+`--tcp ADDR[:PORT]` also serves SPDM over TCP as defined by DMTF DSP0287 1.0. The
+default port is 4194. The requester connects to the daemon; the daemon never connects
+out.
+
+```sh
+spdm-rspd --mode standalone --eid 11 --tcp 0.0.0.0     # any IPv4 address
+spdm-rspd --mode standalone --eid 11 --tcp [::]        # any IPv6 or IPv4 address
+spdm-rspd --mode bridge --eid 11 --tcp 192.0.2.1:4194  # one address
+```
+
+| | bridge | standalone |
+|---|---|---|
+| Certificates, challenge, signed measurements | yes | yes |
+| Secure sessions | no: KEY_EXCHANGE gets UnsupportedRequest | yes |
+| SPDM connection | shared with the MCTP requesters | separate from MCTP |
+
+Bridge mode has no sessions because MCTP and TCP frame secured messages differently
+inside the encrypted part, and only aspeed-irot has the keys.
+
+**The port is open to anyone who can reach it.** There is no access control, and
+DSP0287 forbids TLS. A client cannot read secrets, but it can ask for signatures,
+which keep Caliptra busy and delay aspeed-irot. So listen on a management network
+only. The daemon limits the effect:
+
+- One client at a time; others are disconnected at once.
+- A client is disconnected after 30 s of silence (490 s in a secure session), or if a
+  message is incomplete for 10 s.
+- A client that has kept the daemon busy for 10 s has to wait between requests, so that
+  it uses at most half of the time. An ordinary attestation stays below that.
+
+An SPDM connection ends with its TCP connection. Switching the mode disconnects the
+client.
+
 ## Limits
 
-- One SPDM connection at a time in either mode, like aspeed-irot. A second
-  requester's GET_VERSION ends the first one's connection and sessions.
+- One SPDM connection at a time in either mode, like aspeed-irot; standalone mode has
+  one more for TCP. A second requester's GET_VERSION ends the first one's connection
+  and sessions.
 - Caliptra is shared with aspeed-irot, so signatures can queue behind each other.
   Standalone mode advertises CTExponent 23 (8.4 s) for that reason.
 - The daemon does not register with `mctpd`, so an MCTP Get Message Type Support
